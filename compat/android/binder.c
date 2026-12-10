@@ -30,7 +30,12 @@
 #include "libavutil/log.h"
 #include "binder.h"
 
-#define THREAD_POOL_SIZE 1
+/*
+ * ffmpeg-kit 本地补丁：上游此处有 `#define THREAD_POOL_SIZE 1`，用于
+ * ABinderProcess_setThreadPoolMaxThreadCount(1)。该调用在 App 进程内必然
+ * 触发 "Binder threadpool cannot be shrunk after starting" 而 SIGABRT，
+ * 已整体移除，见下方 android_binder_threadpool_init() 的说明。
+ */
 
 static void *dlopen_libbinder_ndk(void)
 {
@@ -53,21 +58,14 @@ static void *dlopen_libbinder_ndk(void)
 
 static void android_binder_threadpool_init(void)
 {
-    typedef int (*set_thread_pool_max_fn)(uint32_t);
     typedef void (*start_thread_pool_fn)(void);
 
-    set_thread_pool_max_fn set_thread_pool_max = NULL;
     start_thread_pool_fn start_thread_pool = NULL;
 
     void *h = dlopen_libbinder_ndk();
     if (h == NULL)
         return;
 
-    unsigned thead_pool_size = THREAD_POOL_SIZE;
-
-    set_thread_pool_max =
-        (set_thread_pool_max_fn) dlsym(h,
-                                       "ABinderProcess_setThreadPoolMaxThreadCount");
     start_thread_pool =
         (start_thread_pool_fn) dlsym(h, "ABinderProcess_startThreadPool");
 
@@ -77,16 +75,19 @@ static void android_binder_threadpool_init(void)
         return;
     }
 
-    if (set_thread_pool_max != NULL) {
-        int ok = set_thread_pool_max(thead_pool_size);
-        av_log(NULL, AV_LOG_DEBUG,
-               "android/binder: ABinderProcess_setThreadPoolMaxThreadCount(%u) => %s\n",
-               thead_pool_size, ok ? "ok" : "fail");
-    } else {
-        av_log(NULL, AV_LOG_DEBUG,
-               "android/binder: ABinderProcess_setThreadPoolMaxThreadCount is unavailable; using the library default\n");
-    }
-
+    /*
+     * ffmpeg-kit 本地补丁：绝不调用 ABinderProcess_setThreadPoolMaxThreadCount()。
+     *
+     * 上游这份代码是给 ffmpeg 独立可执行文件用的（进程内 binder 池尚未启动，
+     * 设上限不会触发断言）。但 libffmpegkit.so 嵌入 App 时运行在 Java/ART 进程里，
+     * binder 线程池早已由框架启动且上限由框架设定，此时传 1 就构成"缩容"：
+     *   ProcessState::setThreadPoolMaxThreadCount()
+     *     LOG_ALWAYS_FATAL_IF(mThreadPoolStarted && maxThreads < mMaxThreads,
+     *                         "Binder threadpool cannot be shrunk after starting")
+     * 直接 SIGABRT（实测 Android 15+ 必崩，崩在 ffmpeg_execute 开头）。
+     * startThreadPool() 是幂等的，已启动时直接返回，所以只保留它：
+     * 既能保证池存在，又绝不改动上限。
+     */
     start_thread_pool();
     av_log(NULL, AV_LOG_DEBUG,
            "android/binder: ABinderProcess_startThreadPool() called\n");
